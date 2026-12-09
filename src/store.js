@@ -28,6 +28,11 @@ export class Store {
         detail TEXT
       );
     `);
+    this.transaction(() => {
+      if (!this.db.prepare("PRAGMA table_info('runs')").all().some(({ name }) => name === 'delivery')) {
+        this.db.exec('ALTER TABLE runs ADD COLUMN delivery TEXT');
+      }
+    });
   }
 
   close() {
@@ -90,7 +95,7 @@ export class Store {
 
   initialize(slot, now) {
     this.db.prepare(`
-      UPDATE runs SET status = 'uncertain', detail = 'Interrupted while sending', updated_at = ?
+      UPDATE runs SET status = 'uncertain', detail = 'Interrupted while sending', updated_at = ?, delivery = NULL
       WHERE status = 'sending'
     `).run(now);
     this.syncSchedule(slot, now);
@@ -103,7 +108,7 @@ export class Store {
         this.set('last_slot', slot);
       } else if (slot > lastSlot) {
         this.db.prepare(`
-          UPDATE runs SET status = 'expired', detail = 'Superseded by next slot', updated_at = ?
+          UPDATE runs SET status = 'expired', detail = 'Superseded by next slot', updated_at = ?, delivery = NULL
           WHERE slot < ? AND status IN ('pending', 'waiting_auth')
         `).run(now, slot);
         this.enqueue(`scheduled:${slot}`, slot, now);
@@ -121,19 +126,26 @@ export class Store {
 
   nextRun(now) {
     return this.db.prepare(`
-      SELECT id, slot, attempts FROM runs
+      SELECT id, slot, attempts, delivery FROM runs
       WHERE status = 'pending' AND next_attempt <= ? ORDER BY next_attempt, rowid LIMIT 1
     `).get(now);
   }
 
-  beginSend(id, now) {
+  beginSend(id, now, delivery) {
     return this.db.prepare(`
-      UPDATE runs SET status = 'sending', updated_at = ? WHERE id = ? AND status = 'pending'
-    `).run(now, id).changes === 1;
+      UPDATE runs SET status = 'sending', updated_at = ?, delivery = ? WHERE id = ? AND status = 'pending'
+    `).run(now, delivery ? JSON.stringify(delivery) : null, id).changes === 1;
+  }
+
+  continueDelivery(id, now, nextAttempt, delivery) {
+    this.db.prepare(`
+      UPDATE runs SET status = 'pending', updated_at = ?, next_attempt = ?, attempts = 0, delivery = ?
+      WHERE id = ? AND status = 'sending'
+    `).run(now, nextAttempt, JSON.stringify(delivery), id);
   }
 
   finish(id, status, now, detail) {
-    this.db.prepare('UPDATE runs SET status = ?, updated_at = ?, detail = ? WHERE id = ?')
+    this.db.prepare('UPDATE runs SET status = ?, updated_at = ?, detail = ?, delivery = NULL WHERE id = ?')
       .run(status, now, detail, id);
   }
 

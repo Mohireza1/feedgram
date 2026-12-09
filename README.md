@@ -1,6 +1,6 @@
 # tgReadBot
 
-tgReadBot sends up to 10 personalized YouTube Home links to your private Telegram chat at 00:00, 08:00, and 16:00 Asia/Tehran time. It preserves YouTube's recommendation order, includes regular videos and archived streams, and filters out Shorts, active and upcoming streams, and non-video cards. A recommendation may appear in successive digests.
+tgReadBot sends up to 10 personalized YouTube Home links to your private Telegram chat at 00:00, 08:00, and 16:00 Asia/Tehran time. Each link gets its own message with a Telegram preview. The bot preserves YouTube's recommendation order, includes regular videos and archived streams, and filters out Shorts, active and upcoming streams, and non-video cards. A recommendation may appear in successive digests.
 
 ## Develop on Windows
 
@@ -170,6 +170,6 @@ sudo journalctl -u tgreadbot.service -n 50 --no-pager
 1. Send `/login` from the configured private chat. Open the verification URL returned by Google and approve the displayed code. Send `/now` and confirm the digest matches the eligible items in the authenticated Home response in order. Check `/status` for the auth method and result. Record device approval and personalized Home access as separate observations.
 2. Restart the service with `pm2 restart tgreadbot` or `sudo systemctl restart tgreadbot`, depending on the host. Request another digest and check that OAuth is available without a new device code. Once the cached access token expires, request another digest and verify that the refresh also succeeds. Record the restart and refresh outcomes separately.
 3. Upload a Netscape-format `cookies.txt` as a document from your private chat. The file may be up to 256 KiB. It passes through Telegram and the bot attempts to delete the message after download. Use `YOUTUBE_OAUTH_ENABLED=false` and restart the test instance to exercise cookies independently. Confirm `/status` identifies cookies as the active method and `/now` yields personalized links. With cookie mode active on a test instance, invalidate the session, trigger one recovery prompt with `/now`, upload fresh cookies, and confirm the pending digest resumes. Keep cookie mode enabled if device OAuth cannot fetch personalized Home from the VPS.
-4. Check the next slot with `/status`. Let the service run through that boundary, and confirm the chat receives one scheduled digest. Check a second slot with recurring recommendations when possible.
+4. Check the next slot with `/status`. Let the service run through that boundary, and confirm the chat receives the links as separate messages with previews. Check a second slot with recurring recommendations when possible.
 
 Record the host, timestamp, auth method, and verdict for each check. Record video IDs or order when comparing feeds, and keep credential and Telegram API response bodies out of the acceptance notes.

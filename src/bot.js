@@ -137,14 +137,21 @@ export class Bot {
     const run = this.store.nextRun(now);
     if (!run) return false;
 
+    const delivery = run.delivery ? JSON.parse(run.delivery) : await this.prepareDelivery(run);
+    if (this.stopping) return false;
+    if (delivery) await this.sendNext(run, delivery);
+    return true;
+  }
+
+  async prepareDelivery(run) {
     const authRevision = this.authRevision;
     let ids;
     try {
       ids = await this.youtube.fetchVideos();
     } catch (error) {
-      if (this.stopping) return false;
+      if (this.stopping) return;
       if (error?.code === 'AUTH_REQUIRED' || error?.code === 'AUTH_UNAVAILABLE') {
-        if (authRevision !== this.authRevision) return true;
+        if (authRevision !== this.authRevision) return;
         const failedAt = this.clock();
         this.store.syncSchedule(currentSlot(failedAt), failedAt);
         if (this.store.requireAuth(run.id, failedAt)) {
@@ -153,34 +160,45 @@ export class Bot {
       } else {
         this.retry(run, 'YouTube request failed');
       }
-      return true;
+      return;
     }
-    if (this.stopping) return false;
+    if (this.stopping) return;
 
-    const sendingAt = this.clock();
-    this.store.syncSchedule(currentSlot(sendingAt), sendingAt);
-    this.store.markAuthenticated(sendingAt);
+    this.store.markAuthenticated(this.clock());
     const eligible = [...new Set(ids.filter((id) => /^[\w-]{11}$/.test(id)))].slice(0, 10);
-    if (!this.store.beginSend(run.id, sendingAt)) return true;
+    return { ids: eligible, index: 0 };
+  }
 
-    const links = eligible.map((id, index) => `${index + 1}. https://www.youtube.com/watch?v=${id}`);
-    const text = links.length ? links.join('\n') : 'No eligible videos in your YouTube Home feed.';
+  async sendNext(run, delivery) {
+    const now = this.clock();
+    this.store.syncSchedule(currentSlot(now), now);
+    if (!this.store.beginSend(run.id, now, delivery)) return;
+
+    const { ids, index } = delivery;
+    const previewUrl = ids[index] && `https://www.youtube.com/watch?v=${ids[index]}`;
+    const text = previewUrl ?? 'No eligible videos in your YouTube Home feed.';
     try {
-      await this.telegram.sendMessage(this.chatId, text);
+      await this.telegram.sendMessage(this.chatId, text, { previewUrl });
     } catch (error) {
       if (error?.kind === 'rate-limited') {
         this.retry(run, 'Telegram rate limit', error.retryAfter * 1_000);
-      } else if (error?.kind === 'rejected') {
-        this.store.finish(run.id, 'failed', this.clock(), 'Telegram declined the digest');
       } else {
-        this.store.finish(run.id, 'uncertain', this.clock(), 'Telegram delivery could not be confirmed');
+        const rejected = error?.kind === 'rejected';
+        const status = rejected ? 'failed' : 'uncertain';
+        const reason = rejected ? 'Telegram declined the message' : 'Telegram delivery could not be confirmed';
+        this.store.finish(run.id, status, this.clock(), `${reason}. ${index} links confirmed.`);
       }
-      return true;
+      return;
     }
-    const status = links.length ? 'sent' : 'empty';
-    const detail = links.length ? `${links.length} links` : 'No eligible videos';
-    this.store.finish(run.id, status, this.clock(), detail);
-    return true;
+
+    const confirmedAt = this.clock();
+    if (index + 1 < ids.length) {
+      this.store.continueDelivery(run.id, confirmedAt, confirmedAt + 1_100, { ids, index: index + 1 });
+    } else {
+      const status = ids.length ? 'sent' : 'empty';
+      const detail = ids.length ? `${ids.length} links` : 'No eligible videos';
+      this.store.finish(run.id, status, confirmedAt, detail);
+    }
   }
 
   retry(run, detail, minimumDelay = 0) {

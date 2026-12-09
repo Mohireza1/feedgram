@@ -6,10 +6,7 @@ import { MAX_COOKIE_BYTES, Telegram, TelegramError } from '../src/telegram.js';
 
 const firstVideo = 'Aa1Bb2Cc3Dd';
 const secondVideo = 'Ee4Ff5Gg6Hh';
-const digest = [
-  `1. https://www.youtube.com/watch?v=${firstVideo}`,
-  `2. https://www.youtube.com/watch?v=${secondVideo}`,
-].join('\n');
+const links = [firstVideo, secondVideo].map((id) => `https://www.youtube.com/watch?v=${id}`);
 
 function message(updateId, fields, { chatId = 42, userId = 42, type = 'private' } = {}) {
   return {
@@ -18,16 +15,16 @@ function message(updateId, fields, { chatId = 42, userId = 42, type = 'private' 
   };
 }
 
-function fixture(t) {
+function fixture(t, startsAt = '2026-12-09T04:29:00Z') {
   const store = new Store(':memory:', Buffer.alloc(32, 1));
   t.after(() => store.close());
   const sent = [];
-  const telegram = { sendMessage: async (chatId, text) => sent.push({ chatId, text }) };
+  const telegram = { sendMessage: async (chatId, text, options) => sent.push({ chatId, text, ...options }) };
   const youtube = {
     fetchVideos: async () => [firstVideo, firstVideo, 'invalid', secondVideo],
     activeMethod: () => 'oauth',
   };
-  let now = Date.parse('2026-12-09T04:29:00Z');
+  let now = Date.parse(startsAt);
   const bot = new Bot({ store, telegram, youtube, chatId: 42, ownerId: 42, clock: () => now });
   bot.initialize();
   return { store, bot, youtube, telegram, sent, advance: (delta) => { now += delta; } };
@@ -50,49 +47,59 @@ test('manual delivery is idempotent and repeated recommendations still appear in
   const update = message(21, { text: '/now' });
   await bot.handleUpdate(update);
   assert.equal(await bot.tick(), true);
+  advance(1_100);
+  assert.equal(await bot.tick(), true);
   await bot.handleUpdate(update);
   assert.equal(await bot.tick(), false);
   advance(60_000);
   assert.equal(await bot.tick(), true);
-  assert.deepEqual(sent, [{ chatId: '42', text: digest }, { chatId: '42', text: digest }]);
+  advance(1_100);
+  assert.equal(await bot.tick(), true);
+  assert.deepEqual(sent, [...links, ...links].map((link) => ({ chatId: '42', text: link, previewUrl: link })));
 });
 
 test('uncertain Telegram sends are recorded and never automatically repeated', async (t) => {
-  const { bot, store, telegram, advance } = fixture(t);
+  const { bot, store, telegram, sent, advance } = fixture(t);
   let sends = 0;
+  await bot.handleUpdate(message(22, { text: '/now' }));
+  assert.equal(await bot.tick(), true);
+  advance(1_100);
   telegram.sendMessage = async () => {
     sends += 1;
     throw new TelegramError('ambiguous');
   };
-  await bot.handleUpdate(message(22, { text: '/now' }));
   assert.equal(await bot.tick(), true);
   advance(30_000);
   assert.equal(await bot.tick(), false);
   assert.equal(sends, 1);
   assert.equal(store.lastResult()?.status, 'uncertain');
+  assert.deepEqual(sent.map(({ text }) => text), [links[0]]);
 });
 
-test('a known Telegram rate limit retries within the slot after the requested delay', async (t) => {
-  const { bot, store, telegram, sent, advance } = fixture(t);
-  advance(120_000);
+test('a rate limit on the second link resumes after restart without repeating the first link', async (t) => {
+  const { bot, store, youtube, telegram, sent, advance } = fixture(t, '2026-12-09T04:25:00Z');
+  await bot.handleUpdate(message(23, { text: '/now' }));
   assert.equal(await bot.tick(), true);
+  advance(1_100);
   const deliver = telegram.sendMessage;
   telegram.sendMessage = async () => {
     telegram.sendMessage = deliver;
     throw new TelegramError('rate-limited', 90);
   };
-  await bot.handleUpdate(message(23, { text: '/now' }));
   assert.equal(await bot.tick(), true);
+  const restarted = new Bot({ store, youtube, telegram, chatId: 42, ownerId: 42, clock: bot.clock });
+  restarted.initialize();
+  youtube.fetchVideos = () => assert.fail('Resuming delivery should use the saved feed');
   advance(89_999);
-  assert.equal(await bot.tick(), false);
+  assert.equal(await restarted.tick(), false);
   advance(1);
-  assert.equal(await bot.tick(), true);
-  assert.equal(sent.filter(({ text }) => text === digest).length, 2);
+  assert.equal(await restarted.tick(), true);
+  assert.deepEqual(sent.map(({ text }) => text), links);
   assert.equal(store.lastResult()?.status, 'sent');
 });
 
 test('rejects unauthorized and oversized uploads and recovers only the latest waiting digest', async (t) => {
-  const { bot, youtube, telegram, sent } = fixture(t);
+  const { bot, youtube, telegram, sent, advance } = fixture(t);
   let connected = false;
   const buffers = [];
   const deletions = [];
@@ -126,21 +133,27 @@ test('rejects unauthorized and oversized uploads and recovers only the latest wa
   assert.equal(await bot.tick(), false);
   await bot.handleUpdate(message(35, file));
   assert.equal(await bot.tick(), true);
+  advance(1_100);
+  assert.equal(await bot.tick(), true);
   assert.equal(await bot.tick(), false);
   assert.deepEqual(deletions, [['42', 34], ['42', 35]]);
   assert.ok(buffers.every((buffer) => buffer.every((byte) => byte === 0)));
-  assert.equal(sent.filter(({ text }) => text === digest).length, 1);
+  assert.deepEqual(sent.filter(({ previewUrl }) => previewUrl).map(({ text }) => text), links);
 });
 
-test('Telegram sendMessage disables link previews in the wire request', async () => {
+test('Telegram requests each video preview and disables previews for other messages', async () => {
+  const requests = [];
   const telegram = new Telegram('fixture-token', {
     fetchImpl: async (url, request) => {
       assert.match(url, /\/sendMessage$/);
-      const payload = JSON.parse(request.body);
-      assert.deepEqual(payload.link_preview_options, { is_disabled: true });
-      assert.equal(payload.text, digest);
+      requests.push(JSON.parse(request.body));
       return Response.json({ ok: true, result: { message_id: 1 } });
     },
   });
-  await telegram.sendMessage('42', digest);
+  await telegram.sendMessage('42', links[0], { previewUrl: links[0] });
+  await telegram.sendMessage('42', 'Status');
+  assert.deepEqual(requests.map(({ text, link_preview_options }) => [text, link_preview_options]), [
+    [links[0], { url: links[0], is_disabled: false }],
+    ['Status', { is_disabled: true }],
+  ]);
 });
