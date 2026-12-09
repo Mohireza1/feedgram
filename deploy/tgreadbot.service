@@ -1,0 +1,27 @@
+[Unit]
+Description=Telegram digest of YouTube Home recommendations
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tgreadbot
+Group=tgreadbot
+WorkingDirectory=/opt/tgreadbot
+EnvironmentFile=/etc/tgreadbot/tgreadbot.env
+Environment=NODE_ENV=production
+Environment=STATE_DIR=/var/lib/tgreadbot
+StateDirectory=tgreadbot
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/nodejs/bin/node /opt/tgreadbot/src/index.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
